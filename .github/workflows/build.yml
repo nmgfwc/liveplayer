@@ -1,1 +1,241 @@
+name: build-apk
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/example/liveplayer
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "liveplayer"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.9.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.0" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.liveplayer"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.liveplayer"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.media3:media3-exoplayer:1.8.0")
+              implementation("androidx.media3:media3-exoplayer-hls:1.8.0")
+              implementation("androidx.media3:media3-ui:1.8.0")
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="直播播放器"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/java/com/example/liveplayer/MainActivity.kt <<'EOF_FILE'
+          package com.example.liveplayer
 
+          import android.app.Activity
+          import android.os.Bundle
+          import android.view.WindowManager
+          import android.widget.*
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.MimeTypes
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.common.VideoSize
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.ui.PlayerView
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import kotlin.concurrent.thread
+
+          data class Channel(val name: String, val group: String, val url: String)
+
+          fun parseM3u(text: String): List<Channel> {
+              val result = mutableListOf<Channel>()
+              val groupRegex = Regex("""group-title="([^"]*)"""")
+              val attrRegex = Regex("""[\w-]+="[^"]*"""")
+              var name: String? = null
+              var group = ""
+              for (raw in text.removePrefix("\uFEFF").lineSequence()) {
+                  val line = raw.trim()
+                  when {
+                      line.startsWith("#EXTINF") -> {
+                          group = groupRegex.find(line)?.groupValues?.get(1) ?: ""
+                          // 先去掉属性，避免属性值里的逗号干扰频道名
+                          name = line.replace(attrRegex, "").substringAfter(',', "").trim()
+                      }
+                      line.isEmpty() || line.startsWith("#") -> Unit
+                      else -> {
+                          if (line.contains("://")) {
+                              result += Channel(name?.ifEmpty { null } ?: line, group, line)
+                          }
+                          name = null
+                          group = ""
+                      }
+                  }
+              }
+              return result
+          }
+
+          class MainActivity : Activity() {
+              private lateinit var player: ExoPlayer
+              private lateinit var info: TextView
+              private lateinit var adapter: ArrayAdapter<String>
+              private var channels = listOf<Channel>()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  player = ExoPlayer.Builder(this).build()
+                  val playerView = PlayerView(this).also { it.player = player }
+                  val input = EditText(this).apply {
+                      hint = "输入 M3U 列表地址"
+                      setSingleLine()
+                  }
+                  val button = Button(this).apply { text = "加载" }
+                  info = TextView(this)
+                  adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, mutableListOf<String>())
+                  val list = ListView(this).also { it.adapter = adapter }
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      fitsSystemWindows = true
+                  }
+                  root.addView(playerView, LinearLayout.LayoutParams(-1, 0, 1f))
+                  root.addView(info)
+                  root.addView(input)
+                  root.addView(button)
+                  root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+                  setContentView(root)
+
+                  val prefs = getPreferences(MODE_PRIVATE)
+                  input.setText(prefs.getString("url", ""))
+
+                  button.setOnClickListener { load(input.text.toString().trim()) }
+                  list.setOnItemClickListener { _, _, position, _ -> play(channels[position]) }
+
+                  player.addListener(object : Player.Listener {
+                      override fun onVideoSizeChanged(videoSize: VideoSize) {
+                          if (videoSize.width > 0) info.text = "实际分辨率：${videoSize.width}×${videoSize.height}"
+                      }
+
+                      override fun onPlayerError(error: PlaybackException) {
+                          info.text = "播放失败：${error.errorCodeName}"
+                      }
+                  })
+              }
+
+              private fun load(address: String) {
+                  info.text = "加载中…"
+                  thread {
+                      try {
+                          val conn = URL(address).openConnection() as HttpURLConnection
+                          conn.connectTimeout = 10_000
+                          conn.readTimeout = 10_000
+                          val text = try {
+                              check(conn.responseCode == 200) { "HTTP ${conn.responseCode}" }
+                              conn.inputStream.bufferedReader().use { it.readText() }
+                          } finally {
+                              conn.disconnect()
+                          }
+                          // 带 #EXT-X- 标签的是单个 HLS 流，不是频道列表
+                          val parsed = if (text.contains("#EXT-X-")) {
+                              listOf(Channel("当前直播流", "", address))
+                          } else {
+                              parseM3u(text)
+                          }
+                          runOnUiThread {
+                              if (isDestroyed) return@runOnUiThread
+                              channels = parsed
+                              adapter.clear()
+                              adapter.addAll(parsed.map {
+                                  if (it.group.isEmpty()) it.name else "[${it.group}] ${it.name}"
+                              })
+                              info.text = "共 ${parsed.size} 个频道"
+                              getPreferences(MODE_PRIVATE).edit().putString("url", address).apply()
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread { info.text = "加载失败：${e.message}" }
+                      }
+                  }
+              }
+
+              private fun play(channel: Channel) {
+                  info.text = "正在打开：${channel.name}"
+                  val item = MediaItem.Builder().setUri(channel.url)
+                  if (channel.url.contains("m3u8", ignoreCase = true)) {
+                      item.setMimeType(MimeTypes.APPLICATION_M3U8)
+                  }
+                  player.stop()
+                  player.setMediaItem(item.build())
+                  player.prepare()
+                  player.play()
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  player.pause()
+              }
+
+              override fun onDestroy() {
+                  player.release()
+                  super.onDestroy()
+              }
+          }
+          EOF_FILE
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liveplayer-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
